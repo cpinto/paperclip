@@ -19,6 +19,27 @@ export function FrontDoor({ onChoose }: FrontDoorProps) {
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-lg w-full">
         <button
+          autoFocus
+          className={cn(
+            "flex flex-col items-center gap-3 rounded-lg border-2 border-foreground p-6",
+            "hover:bg-accent/30 transition-all",
+            "text-center group cursor-pointer",
+          )}
+          onClick={() => onChoose("grow")}
+        >
+          <div className="rounded-full bg-muted/50 p-3 group-hover:bg-accent transition-colors">
+            <Zap className="h-6 w-6" />
+          </div>
+          <div>
+            <h3 className="font-semibold text-sm">I have work in flight</h3>
+            <p className="text-xs text-muted-foreground mt-1">
+              Hand over what's already running. Your chief of staff investigates it and proposes how to structure the
+              work and who should do it.
+            </p>
+          </div>
+        </button>
+
+        <button
           className={cn(
             "flex flex-col items-center gap-3 rounded-lg border-2 border-border p-6",
             "hover:border-foreground hover:bg-accent/30 transition-all",
@@ -30,28 +51,9 @@ export function FrontDoor({ onChoose }: FrontDoorProps) {
             <Rocket className="h-6 w-6" />
           </div>
           <div>
-            <h3 className="font-semibold text-sm">Build a new company</h3>
+            <h3 className="font-semibold text-sm">Starting from scratch</h3>
             <p className="text-xs text-muted-foreground mt-1">
-              Begin with a mission, bring on a lead agent, and grow a team of agents to do the work.
-            </p>
-          </div>
-        </button>
-
-        <button
-          className={cn(
-            "flex flex-col items-center gap-3 rounded-lg border-2 border-border p-6",
-            "hover:border-foreground hover:bg-accent/30 transition-all",
-            "text-center group cursor-pointer",
-          )}
-          onClick={() => onChoose("grow")}
-        >
-          <div className="rounded-full bg-muted/50 p-3 group-hover:bg-accent transition-colors">
-            <Zap className="h-6 w-6" />
-          </div>
-          <div>
-            <h3 className="font-semibold text-sm">Add agents to your org</h3>
-            <p className="text-xs text-muted-foreground mt-1">
-              Bring AI agents into your existing team or workflows.
+              Nothing running yet. Begin with a mission, bring on a lead agent, and grow a team from there.
             </p>
           </div>
         </button>

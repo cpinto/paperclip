@@ -357,7 +357,20 @@ async function hasCodexNativeCredentials(codexHome: string): Promise<boolean> {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
     const record = parsed as Record<string, unknown>;
-    return isNonEmpty(record.OPENAI_API_KEY) || isNonEmpty(record.refresh_token);
+    if (isNonEmpty(record.OPENAI_API_KEY) || isNonEmpty(record.refresh_token)) return true;
+    // `codex login` in ChatGPT auth mode leaves OPENAI_API_KEY empty and nests
+    // its credentials under `tokens` rather than writing a top-level
+    // refresh_token. The CLI lane already understands this shape (see
+    // hasUsableAuthPayload in codex-home.ts); this probe did not, so a
+    // fully logged-in user was told no credentials were detected.
+    const tokens = record.tokens;
+    if (tokens !== null && typeof tokens === "object" && !Array.isArray(tokens)) {
+      const parsedTokens = tokens as Record<string, unknown>;
+      return ["id_token", "access_token", "refresh_token"].some((key) =>
+        isNonEmpty(parsedTokens[key]),
+      );
+    }
+    return false;
   } catch {
     return false;
   }

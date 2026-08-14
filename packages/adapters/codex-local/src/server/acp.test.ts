@@ -386,6 +386,89 @@ describe("codex_local ACP lane", () => {
     expect(nodeVersionMeetsCodexAcpMinimum()).toBe(true);
   });
 
+  it("detects `codex login` ChatGPT-mode credentials nested under tokens", async () => {
+    // Regression: `codex login` in ChatGPT auth mode writes an empty
+    // OPENAI_API_KEY and nests its credentials under `tokens`. The probe only
+    // looked for a top-level refresh_token, so a fully logged-in user was told
+    // no credentials were detected.
+    const root = await makeTempRoot("paperclip-codex-acp-auth-");
+    const commandPath = path.join(root, "bin", "codex-acp");
+    await fs.mkdir(path.dirname(commandPath), { recursive: true });
+    await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
+    const codexHome = path.join(root, "codex-home");
+    await fs.mkdir(codexHome, { recursive: true });
+    await fs.writeFile(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: "",
+        tokens: {
+          id_token: "id-token-value",
+          access_token: "access-token-value",
+          refresh_token: "refresh-token-value",
+          account_id: "acct_123",
+        },
+        last_refresh: "2026-08-14T15:00:00Z",
+      }),
+      "utf8",
+    );
+    setNodeVersion("v22.13.0");
+
+    const result = await testCodexAcpEnvironment({
+      adapterType: "codex_local",
+      companyId: "company-1",
+      config: {
+        engine: "acp",
+        cwd: root,
+        agentCommand: commandPath,
+        env: { CODEX_HOME: codexHome },
+      },
+    });
+
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({
+        code: "codex_acp_native_auth_detected",
+        level: "info",
+      }),
+    );
+    expect(result.checks).not.toContainEqual(
+      expect.objectContaining({ code: "codex_acp_credentials_missing" }),
+    );
+  });
+
+  it("still warns when auth.json carries no usable token material", async () => {
+    const root = await makeTempRoot("paperclip-codex-acp-noauth-");
+    const commandPath = path.join(root, "bin", "codex-acp");
+    await fs.mkdir(path.dirname(commandPath), { recursive: true });
+    await fs.writeFile(commandPath, "#!/usr/bin/env sh\n", "utf8");
+    const codexHome = path.join(root, "codex-home");
+    await fs.mkdir(codexHome, { recursive: true });
+    await fs.writeFile(
+      path.join(codexHome, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: "", tokens: { account_id: "acct_1" } }),
+      "utf8",
+    );
+    setNodeVersion("v22.13.0");
+
+    const result = await testCodexAcpEnvironment({
+      adapterType: "codex_local",
+      companyId: "company-1",
+      config: {
+        engine: "acp",
+        cwd: root,
+        agentCommand: commandPath,
+        env: { CODEX_HOME: codexHome },
+      },
+    });
+
+    expect(result.checks).toContainEqual(
+      expect.objectContaining({
+        code: "codex_acp_credentials_missing",
+        level: "warn",
+      }),
+    );
+  });
+
   it("reports ACP prerequisites for the ACP lane", async () => {
     const root = await makeTempRoot("paperclip-codex-acp-env-");
     const commandPath = path.join(root, "bin", "codex-acp");

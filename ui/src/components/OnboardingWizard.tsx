@@ -38,6 +38,14 @@ import {
   selectDefaultCompanyGoalId,
   selectReusableOnboardingProject,
 } from "../lib/onboarding-launch";
+import {
+  GREENFIELD_TASK_DESCRIPTION,
+  GREENFIELD_TASK_TITLE,
+  buildTransferFirstTask,
+  normalizeTransferSources,
+  type TransferContext,
+} from "../lib/onboarding-transfer";
+import { toolsApi } from "../api/tools";
 import { buildNewAgentRuntimeConfig } from "../lib/new-agent-runtime-config";
 import { DEFAULT_CODEX_LOCAL_BYPASS_APPROVALS_AND_SANDBOX } from "@paperclipai/adapter-codex-local";
 import { DEFAULT_CURSOR_LOCAL_MODEL } from "@paperclipai/adapter-cursor-local";
@@ -81,13 +89,11 @@ function buildMissionFromQuestionnaire(q1: string, q2: string, q3: string, q4: s
   return parts.join(" ");
 }
 
-const ONBOARDING_STORAGE_KEY = "paperclip-onboarding-state";
-const DEFAULT_TASK_TITLE = "Hire your first engineer and create a hiring plan";
-const DEFAULT_TASK_DESCRIPTION = `You are the CEO. You set the direction for the company.
-
-- hire a founding engineer
-- write a hiring plan
-- break the roadmap into concrete tasks and start delegating work`;
+// Versioned: the persisted shape gained objective/sources/connections/notes, and
+// a session saved under the old key resumes mid-flow on a path that no longer
+// means what it did. Bumping discards stale state instead of restoring a user
+// into a step the wizard no longer leads with.
+const ONBOARDING_STORAGE_KEY = "paperclip-onboarding-state-v2";
 const INCOMPLETE_ONBOARDING_STATE_MESSAGE =
   "Onboarding state is incomplete. Please restart onboarding and try again.";
 
@@ -148,6 +154,17 @@ export function OnboardingWizard() {
   const [growWorkflows, setGrowWorkflows] = useState((saved?.growWorkflows as string) ?? "");
   const [growPainPoints, setGrowPainPoints] = useState((saved?.growPainPoints as string) ?? "");
   const [growAutomate, setGrowAutomate] = useState((saved?.growAutomate as string) ?? "");
+
+  // Knowledge-transfer fields — the "I have work in flight" path. The operator
+  // states the objective they're driving at now and points the lead agent at
+  // the work that already exists, rather than declaring an abstract mission.
+  const [objective, setObjective] = useState((saved?.objective as string) ?? "");
+  const [sources, setSources] = useState<string[]>((saved?.sources as string[]) ?? []);
+  const [sourceDraft, setSourceDraft] = useState("");
+  const [selectedConnections, setSelectedConnections] = useState<string[]>(
+    (saved?.selectedConnections as string[]) ?? []
+  );
+  const [transferNotes, setTransferNotes] = useState((saved?.transferNotes as string) ?? "");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelOpen, setModelOpen] = useState(false);
@@ -238,6 +255,7 @@ export function OnboardingWizard() {
       createdCompanyId, createdCompanyPrefix, createdAgentId,
       createdCompanyGoalId, createdProjectId, createdIssueRef,
       onboardingPath, growWorkflows, growPainPoints, growAutomate,
+      objective, sources, selectedConnections, transferNotes,
     };
     localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify(state));
   }, [
@@ -246,7 +264,67 @@ export function OnboardingWizard() {
     createdCompanyId, createdCompanyPrefix, createdAgentId,
     createdCompanyGoalId, createdProjectId, createdIssueRef,
     onboardingPath, growWorkflows, growPainPoints, growAutomate,
+    objective, sources, selectedConnections, transferNotes,
   ]);
+
+  // Knowledge transfer is the default: only an explicit "create" choice gets the
+  // legacy mission-first flow. A missing or unrecognised path must not silently
+  // fall back to greenfield — that mismatch is how a restored session ends up
+  // showing the new step while still creating the old "hire an engineer" task.
+  const transferring = onboardingPath !== "create";
+
+  // The transfer path is gated on the current objective rather than a mission —
+  // stating what you're driving at now is the point of it.
+  const step2Ready = Boolean(
+    companyName.trim() && (transferring ? objective.trim() : companyGoal.trim())
+  );
+
+  // Tool connections are per-company, and on a brand-new company none exist yet
+  // (the company is created at the step 2 -> 3 transition). Query only when we
+  // actually have a company; otherwise the UI says so rather than inventing a
+  // catalog of apps that aren't connected.
+  const connectionsCompanyId = createdCompanyId ?? existingCompanyId ?? null;
+  const { data: toolConnections } = useQuery({
+    queryKey: ["onboarding-tool-connections", connectionsCompanyId],
+    queryFn: () => toolsApi.listConnections(connectionsCompanyId as string),
+    enabled: Boolean(connectionsCompanyId) && effectiveOnboardingOpen && transferring,
+  });
+
+  const availableConnections = useMemo(
+    () =>
+      (toolConnections?.connections ?? [])
+        .map((connection) => connection.name?.trim())
+        .filter((name): name is string => Boolean(name)),
+    [toolConnections]
+  );
+
+  const transferContext: TransferContext = useMemo(
+    () => ({
+      objective,
+      sources,
+      connections: selectedConnections,
+      notes: transferNotes,
+    }),
+    [objective, sources, selectedConnections, transferNotes]
+  );
+
+  function addSource(raw: string) {
+    if (!raw.trim()) return;
+    setSources(normalizeTransferSources([...sources, raw]));
+    setSourceDraft("");
+  }
+
+  function removeSource(source: string) {
+    setSources(sources.filter((entry) => entry !== source));
+  }
+
+  function toggleConnection(name: string) {
+    setSelectedConnections(
+      selectedConnections.includes(name)
+        ? selectedConnections.filter((entry) => entry !== name)
+        : [...selectedConnections, name]
+    );
+  }
 
   const {
     data: adapterModels,
@@ -441,11 +519,17 @@ export function OnboardingWizard() {
       }
 
       if (!createdIssueRef) {
+        // The knowledge-transfer path opens with an investigation whose
+        // deliverable is a proposal, not execution. The greenfield path keeps
+        // the original "hire your first engineer" starter task.
+        const firstTask = transferring
+          ? buildTransferFirstTask(transferContext)
+          : { title: GREENFIELD_TASK_TITLE, description: GREENFIELD_TASK_DESCRIPTION };
         const issue = await issuesApi.create(
           createdCompanyId,
           buildOnboardingIssuePayload({
-            title: DEFAULT_TASK_TITLE,
-            description: DEFAULT_TASK_DESCRIPTION,
+            title: firstTask.title,
+            description: firstTask.description,
             assigneeAgentId: createdAgentId,
             projectId,
             goalId
@@ -553,7 +637,11 @@ export function OnboardingWizard() {
       setSelectedCompanyId(company.id);
       queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
 
-      const parsedGoal = parseOnboardingGoalInput(companyGoal);
+      // On the transfer path the company-level goal is what the operator is
+      // driving at now; the longer-term direction is optional and secondary.
+      const parsedGoal = parseOnboardingGoalInput(
+        transferring ? objective.trim() || companyGoal : companyGoal
+      );
       const goal = await goalsApi.create(company.id, {
         title: parsedGoal.title,
         ...(parsedGoal.description
@@ -664,6 +752,7 @@ export function OnboardingWizard() {
               growPainPoints,
               growAutomate,
               q1, q2, q3, q4,
+              transfer: transferring ? transferContext : null,
             }),
           },
           createdCompanyId,
@@ -736,7 +825,7 @@ export function OnboardingWizard() {
       e.preventDefault();
       if (step === 0) return; // front door requires click
       if (step === 1 && companyName.trim()) setStep(2);
-      else if (step === 2 && companyName.trim() && companyGoal.trim()) handleConfirmMission();
+      else if (step === 2 && step2Ready) handleConfirmMission();
       else if (step === 3 && agentName.trim()) setStep(4);
       else if (step === 4 && agentName.trim()) handleGiveHeartbeat();
       else if (step === 5) handleLaunchToDashboard();
@@ -879,83 +968,142 @@ export function OnboardingWizard() {
               )}
 
               {/* Step content */}
-              {step === 2 && onboardingPath === "grow" && (
+              {step === 2 && onboardingPath !== "create" && (
                 <div className="space-y-5">
                   <div className="flex items-center gap-3 mb-1">
                     <div className="bg-muted/50 p-2">
                       <Sparkles className="h-5 w-5 text-muted-foreground" />
                     </div>
                     <div>
-                      <h3 className="font-medium">Tell us about your team</h3>
+                      <h3 className="font-medium">What are you driving at?</h3>
                       <p className="text-xs text-muted-foreground">
-                        We'll use this to set up your lead agent and plan which agents to add.
+                        Your chief of staff investigates what you already have, then proposes how to structure it. You approve.
                       </p>
                     </div>
                   </div>
+
                   <div className="group">
-                    <label className="text-xs text-muted-foreground mb-1 block">What does your team work on?</label>
-                    <input
-                      className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50"
-                      placeholder="e.g. We create educational YouTube content about AI"
-                      value={q1}
-                      onChange={(e) => setQ1(e.target.value)}
-                    />
-                  </div>
-                  <div className="group">
-                    <label className="text-xs text-muted-foreground mb-1 block">What are your current workflows?</label>
+                    <label className="text-xs text-foreground mb-1 block">
+                      What do you want to achieve right now?
+                    </label>
                     <textarea
                       className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50 resize-none min-h-(--sz-60px)"
-                      placeholder="e.g. Manual content creation, spreadsheet tracking, email outreach"
-                      value={growWorkflows}
-                      onChange={(e) => setGrowWorkflows(e.target.value)}
+                      placeholder="e.g. Get the Q3 launch out the door without dropping the two client projects already running"
+                      value={objective}
+                      onChange={(e) => setObjective(e.target.value)}
                     />
+                    <p className="text-(length:--text-micro) text-muted-foreground mt-1">
+                      The outcome you're chasing now — not a mission statement.
+                    </p>
                   </div>
+
                   <div className="group">
-                    <label className="text-xs text-muted-foreground mb-1 block">What pain points would you solve with AI?</label>
-                    <textarea
-                      className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50 resize-none min-h-(--sz-60px)"
-                      placeholder="e.g. Can't produce content fast enough, no time for social media"
-                      value={growPainPoints}
-                      onChange={(e) => setGrowPainPoints(e.target.value)}
-                    />
+                    <label className="text-xs text-foreground mb-1 block">
+                      Where does that work already live?
+                    </label>
+                    {sources.length > 0 && (
+                      <div className="space-y-1.5 mb-2">
+                        {sources.map((source) => (
+                          <div
+                            key={source}
+                            className="flex items-center gap-2 rounded-md border border-border px-3 py-1.5"
+                          >
+                            <span className="text-sm flex-1 break-all">{source}</span>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${source}`}
+                              className="text-muted-foreground hover:text-foreground transition-colors shrink-0"
+                              onClick={() => removeSource(source)}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center gap-2">
+                      <input
+                        className="flex-1 rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50"
+                        placeholder="e.g. ~/dev/estratos · Linear: EST team · Cowork: Q3 planning · Google Ads: WLS account"
+                        value={sourceDraft}
+                        onChange={(e) => setSourceDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addSource(sourceDraft);
+                          }
+                        }}
+                      />
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!sourceDraft.trim()}
+                        onClick={() => addSource(sourceDraft)}
+                      >
+                        Add
+                      </Button>
+                    </div>
+                    <p className="text-(length:--text-micro) text-muted-foreground mt-1">
+                      Anything: a repo path, a Linear team, a Cowork space, an ad account, a doc. One per line — your
+                      chief of staff works out how to reach each one, and tells you what it couldn't.
+                    </p>
                   </div>
-                  <div className="group">
-                    <label className="text-xs text-muted-foreground mb-1 block">What would you automate first?</label>
-                    <input
-                      className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50"
-                      placeholder="e.g. Social media scheduling and content repurposing"
-                      value={growAutomate}
-                      onChange={(e) => setGrowAutomate(e.target.value)}
-                    />
-                  </div>
-                  {companyName.trim() && q1.trim() && (
-                    <>
-                      {!companyGoal.trim() && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            const parts = [q1.trim()];
-                            if (growPainPoints.trim()) parts.push(`Key challenge: ${growPainPoints.trim()}`);
-                            if (growAutomate.trim()) parts.push(`First priority: automate ${growAutomate.trim().toLowerCase()}`);
-                            setCompanyGoal(parts.join(". "));
-                          }}
-                        >
-                          Generate mission from answers
-                        </Button>
-                      )}
-                      {companyGoal.trim() && (
-                        <div className="group">
-                          <label className="text-xs text-foreground mb-1 block">Generated mission — edit however you like:</label>
-                          <textarea
-                            className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50 resize-none min-h-(--sz-60px)"
-                            value={companyGoal}
-                            onChange={(e) => setCompanyGoal(e.target.value)}
-                          />
-                        </div>
-                      )}
-                    </>
+
+                  {availableConnections.length > 0 && (
+                    <div className="group">
+                      <label className="text-xs text-foreground mb-1 block">
+                        Connected tools to investigate
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {availableConnections.map((name) => {
+                          const active = selectedConnections.includes(name);
+                          return (
+                            <button
+                              key={name}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => toggleConnection(name)}
+                              className={cn(
+                                "rounded-full border px-3 py-1 text-xs transition-colors",
+                                active
+                                  ? "border-foreground bg-foreground text-background"
+                                  : "border-border text-muted-foreground hover:text-foreground"
+                              )}
+                            >
+                              {name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
+
+                  <div className="group">
+                    <label className="text-xs text-muted-foreground mb-1 block">
+                      Anything else worth handing over?
+                    </label>
+                    <textarea
+                      className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50 resize-none min-h-(--sz-60px)"
+                      placeholder="Constraints, deadlines, who's involved, what's already been tried, what's stalled"
+                      value={transferNotes}
+                      onChange={(e) => setTransferNotes(e.target.value)}
+                    />
+                  </div>
+
+                  <details className="group/details">
+                    <summary className="text-(length:--text-micro) text-muted-foreground hover:text-foreground transition-colors cursor-pointer">
+                      Add a longer-term direction (optional)
+                    </summary>
+                    <div className="mt-2">
+                      <textarea
+                        className="w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50 resize-none min-h-(--sz-60px)"
+                        placeholder="Where this is all heading, if you want it on record"
+                        value={companyGoal}
+                        onChange={(e) => setCompanyGoal(e.target.value)}
+                      />
+                    </div>
+                  </details>
+
                   <button
                     className="text-(length:--text-micro) text-muted-foreground hover:text-foreground transition-colors"
                     onClick={() => { setOnboardingPath(null); setStep(0); }}
@@ -1015,7 +1163,7 @@ export function OnboardingWizard() {
               )}
 
               {/* Step 2: Define your mission */}
-              {step === 2 && onboardingPath !== "grow" && (
+              {step === 2 && onboardingPath === "create" && (
                 <div className="space-y-5">
                   <div className="flex items-center gap-3 mb-1">
                     <div className="bg-muted/50 p-2">
@@ -1663,7 +1811,7 @@ export function OnboardingWizard() {
                   {step === 2 && (
                     <Button
                       size="sm"
-                      disabled={!companyName.trim() || !companyGoal.trim() || loading}
+                      disabled={!step2Ready || loading}
                       onClick={handleConfirmMission}
                     >
                       {loading ? (
@@ -1671,7 +1819,11 @@ export function OnboardingWizard() {
                       ) : (
                         <ArrowRight className="h-3.5 w-3.5 mr-1" />
                       )}
-                      {loading ? "Creating..." : "Confirm mission"}
+                      {loading
+                        ? "Creating..."
+                        : transferring
+                          ? "Hand it over"
+                          : "Confirm mission"}
                     </Button>
                   )}
                   {step === 3 && (
